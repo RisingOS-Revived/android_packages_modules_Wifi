@@ -1764,8 +1764,7 @@ public class ClientModeImpl extends StateMachine implements ClientMode {
             // re-randomize the MAC address of the interface since it's undergoing recovery. Thus,
             // check every time the interface goes up and re-randomize if the failure was detected.
             if (mWifiGlobals.isConnectedMacRandomizationEnabled()) {
-                mFailedToResetMacAddress = !mWifiNative.setStaMacAddress(
-                        mInterfaceName, MacAddressUtils.createRandomUnicastAddress());
+                mFailedToResetMacAddress = !applyIdleInterfaceMac();
                 if (mFailedToResetMacAddress) {
                     Log.e(getTag(), "Failed to set random MAC address on interface up");
                 }
@@ -4774,9 +4773,11 @@ public class ClientModeImpl extends StateMachine implements ClientMode {
         }
         String currentMacString = mWifiNative.getMacAddress(mInterfaceName);
         MacAddress currentMac = NativeUtil.getMacAddressOrNull(currentMacString);
-        MacAddress newMac = mWifiConfigManager.getRandomizedMacAndUpdateIfNeeded(config,
-                isSecondaryInternet() && mClientModeManager.isSecondaryInternetDbsAp());
-        if (!WifiConfiguration.isValidMacAddressForRandomization(newMac)) {
+        MacAddress customMac = mWifiConfigManager.getCustomMacOverride(config);
+        MacAddress newMac = customMac != null ? customMac
+                : mWifiConfigManager.getRandomizedMacAndUpdateIfNeeded(config,
+                        isSecondaryInternet() && mClientModeManager.isSecondaryInternetDbsAp());
+        if (customMac == null && !WifiConfiguration.isValidMacAddressForRandomization(newMac)) {
             Log.wtf(getTag(), "Config generated an invalid MAC address");
             return SetMacAddressStatus.INVALID_MAC_ADDRESS;
         } else if (Objects.equals(newMac, currentMac)) {
@@ -4784,19 +4785,46 @@ public class ClientModeImpl extends StateMachine implements ClientMode {
             return SetMacAddressStatus.MAC_ADDRESS_ALREADY_SET;
         } else {
             mWifiMetrics.logStaEvent(mInterfaceName, StaEvent.TYPE_MAC_CHANGE, config);
-            boolean setMacSuccess =
-                    mWifiNative.setStaMacAddress(mInterfaceName, newMac);
+            boolean setMacSuccess = customMac != null
+                    ? setStaMacWithRetry(newMac)
+                    : mWifiNative.setStaMacAddress(mInterfaceName, newMac);
             if (setMacSuccess) {
                 mWifiNative.removeNetworkCachedDataIfNeeded(config.networkId, newMac);
             }
-            if (mVerboseLoggingEnabled) {
+            if (mVerboseLoggingEnabled || customMac != null) {
                 Log.d(getTag(), "ConnectedMacRandomization SSID(" + config.getPrintableSsid()
                         + "). setMacAddress(" + newMac.toString() + ") from "
-                        + currentMacString + " = " + setMacSuccess);
+                        + currentMacString + " = " + setMacSuccess
+                        + (customMac != null ? " [custom]" : ""));
             }
             return setMacSuccess ? SetMacAddressStatus.SUCCESS
                     : SetMacAddressStatus.FAILED_TO_SET_MAC_ADDRESS;
         }
+    }
+
+    private boolean setStaMacWithRetry(MacAddress mac) {
+        for (int i = 0; i < 3; i++) {
+            if (mWifiNative.setStaMacAddress(mInterfaceName, mac)) {
+                return true;
+            }
+            Log.w(getTag(), "setStaMacAddress(" + mac + ") failed, attempt " + (i + 1));
+            try {
+                Thread.sleep(50);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        return false;
+    }
+
+    private boolean applyIdleInterfaceMac() {
+        MacAddress custom = mWifiConfigManager.getCustomMacOverride();
+        if (custom != null && mWifiNative.setStaMacAddress(mInterfaceName, custom)) {
+            return true;
+        }
+        return mWifiNative.setStaMacAddress(
+                mInterfaceName, MacAddressUtils.createRandomUnicastAddress());
     }
 
     /**
@@ -5236,8 +5264,7 @@ public class ClientModeImpl extends StateMachine implements ClientMode {
                         mMacRandomizationPending = false;
                         if (getCurrentState() == mDisconnectedState) {
                             // Randomize MAC only if still not connected to wifi
-                            mFailedToResetMacAddress = !mWifiNative.setStaMacAddress(
-                                    mInterfaceName, MacAddressUtils.createRandomUnicastAddress());
+                            mFailedToResetMacAddress = !applyIdleInterfaceMac();
                             if (mFailedToResetMacAddress) {
                                 Log.e(getTag(), "Failed to set random MAC address after delay");
                             }
@@ -6230,8 +6257,7 @@ public class ClientModeImpl extends StateMachine implements ClientMode {
             // 2. Set a random MAC address to ensure that we're not leaking the MAC address.
             mWifiNative.disableNetwork(mInterfaceName);
             if (mWifiGlobals.isConnectedMacRandomizationEnabled()) {
-                mFailedToResetMacAddress = !mWifiNative.setStaMacAddress(
-                        mInterfaceName, MacAddressUtils.createRandomUnicastAddress());
+                mFailedToResetMacAddress = !applyIdleInterfaceMac();
                 if (mFailedToResetMacAddress) {
                     Log.e(getTag(), "Failed to set random MAC address on disconnect");
                 }
@@ -8958,7 +8984,9 @@ public class ClientModeImpl extends StateMachine implements ClientMode {
             WifiConfiguration config) {
         SetMacAddressStatus setMacStatus = SetMacAddressStatus.SUCCESS;
 
-        if (mWifiGlobals.isConnectedMacRandomizationEnabled()) {
+        if (mWifiConfigManager.getCustomMacOverride(config) != null) {
+            setMacStatus = configureRandomizedMacAddress(config);
+        } else if (mWifiGlobals.isConnectedMacRandomizationEnabled()) {
             boolean isMacRandomizationForceDisabled = isMacRandomizationForceDisabledOnSsid(config);
             if (config.macRandomizationSetting == WifiConfiguration.RANDOMIZATION_NONE
                     || isMacRandomizationForceDisabled) {
@@ -8973,12 +9001,12 @@ public class ClientModeImpl extends StateMachine implements ClientMode {
                 config.macRandomizationSetting = WifiConfiguration.RANDOMIZATION_NONE;
                 mWifiConfigManager.addOrUpdateNetwork(config, Process.SYSTEM_UID);
             }
+        }
 
-            if (setMacStatus != SetMacAddressStatus.SUCCESS
-                    && setMacStatus != SetMacAddressStatus.MAC_ADDRESS_ALREADY_SET) {
-                Log.e(getTag(), "Failed to update MAC address on Wifi configuration, status: "
-                        + setMacStatus.name());
-            }
+        if (setMacStatus != SetMacAddressStatus.SUCCESS
+                && setMacStatus != SetMacAddressStatus.MAC_ADDRESS_ALREADY_SET) {
+            Log.e(getTag(), "Failed to update MAC address on Wifi configuration, status: "
+                    + setMacStatus.name());
         }
         return setMacStatus;
     }
